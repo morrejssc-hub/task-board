@@ -1,0 +1,237 @@
+#!/usr/bin/env python3
+"""Task Board CLI - orchestrate AI coding tools."""
+
+import argparse
+import os
+import sys
+
+# Ensure the script's directory is in the path
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from tb_core import (
+    init_task, load_state, save_state, load_config,
+    archive_task, TASK_DIR, STATE_FILE, normalize_workflow,
+)
+from tb_tui import run_tui
+
+
+def _write_text_file(path, content):
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    with open(path, "w") as f:
+        f.write(content)
+
+
+def _read_text_file(path, label):
+    if not os.path.isfile(path):
+        print(f"{label} not found: {path}")
+        sys.exit(1)
+    with open(path, "r") as f:
+        return f.read()
+
+
+def cmd_init(args):
+    if os.path.exists(os.path.join(args.workdir, STATE_FILE)):
+        print(f"Task already exists in {args.workdir}/.task/")
+        print("Use 'tb archive' first, or 'tb run' to continue.")
+        sys.exit(1)
+
+    workflow = normalize_workflow(args.workflow)
+
+    if args.requirements and args.requirements_file:
+        print("Use either --requirements or --requirements-file, not both.")
+        sys.exit(1)
+
+    if workflow == "implement":
+        if args.requirements or args.requirements_file:
+            print("Implement workflow does not use requirements input. Use --plan-file instead.")
+            sys.exit(1)
+        if not args.plan_file:
+            print("Implement workflow requires --plan-file to seed the design artifact.")
+            sys.exit(1)
+    elif args.plan_file:
+        print("--plan-file is only valid with --workflow implement.")
+        sys.exit(1)
+
+    state = init_task(args.title, args.workdir, workflow=workflow)
+
+    # Save design input for workflows that start from requirements
+    if args.requirements:
+        req_path = os.path.join(args.workdir, TASK_DIR, "requirements.md")
+        _write_text_file(req_path, args.requirements)
+    elif args.requirements_file:
+        req_path = os.path.join(args.workdir, TASK_DIR, "requirements.md")
+        _write_text_file(req_path, _read_text_file(args.requirements_file, "Requirements file"))
+
+    # Seed the design artifact for implement-only workflow
+    if args.plan_file:
+        plan_path = os.path.join(args.workdir, TASK_DIR, "artifacts", "design", "plan.md")
+        _write_text_file(plan_path, _read_text_file(args.plan_file, "Plan file"))
+
+    print(f"Initialized task: {state.task}")
+    print(f"  Workflow: {state.workflow}")
+    print(f"  Directory: {args.workdir}/{TASK_DIR}/")
+    print(f"  Phase: {state.phase} > {state.step}")
+    print()
+
+    if not args.no_tui:
+        print("Starting TUI...")
+        run_tui(args.workdir)
+
+
+def cmd_run(args):
+    state = load_state(args.workdir)
+    if not state:
+        print("No task found. Run 'tb init <title>' first.")
+        sys.exit(1)
+
+    if state.status == "done":
+        print(f"Task '{state.task}' is already done. Use 'tb archive' to archive.")
+        sys.exit(0)
+
+    state.status = "running"
+    save_state(state, args.workdir)
+    run_tui(args.workdir)
+
+
+def cmd_status(args):
+    state = load_state(args.workdir)
+    if not state:
+        print("No active task.")
+        sys.exit(0)
+
+    config = load_config(args.workdir)
+    step_cfg = None
+    if config:
+        phase_cfg = config.get("phases", {}).get(state.phase, {})
+        step_cfg = phase_cfg.get(state.step, {})
+
+    print(f"Task:    {state.task}")
+    print(f"Workflow:{state.workflow:>9}")
+    print(f"Status:  {state.status.upper()}")
+    print(f"Phase:   {state.phase}")
+    print(f"Step:    {state.step}")
+    print(f"Round:   {state.round}")
+    if step_cfg:
+        print(f"Backend: {step_cfg.get('backend', '?')}")
+    if state.error:
+        print(f"Error:   {state.error}")
+    print()
+
+    if state.history:
+        print("Recent history:")
+        for entry in state.history[-5:]:
+            ts = entry.get("at", "")[:19]
+            note = entry.get("note", "")
+            art = entry.get("artifact", "")
+            line = f"  [{ts}] {entry['phase']}.{entry['step']}"
+            if note:
+                line += f" - {note}"
+            if art:
+                line += f" -> {art}"
+            print(line)
+
+
+def cmd_archive(args):
+    state = load_state(args.workdir)
+    if not state:
+        print("No active task.")
+        sys.exit(0)
+
+    path = archive_task(args.workdir)
+    if path:
+        print(f"Archived to: {path}")
+    else:
+        print("Archive failed.")
+
+
+def cmd_config(args):
+    config = load_config(args.workdir)
+    if not config:
+        print("No task found.")
+        sys.exit(1)
+
+    if args.set:
+        # Format: phase.step.key=value, e.g., design.review.backend=claude
+        parts = args.set.split("=", 1)
+        if len(parts) != 2:
+            print("Format: phase.step.key=value")
+            sys.exit(1)
+        path_parts = parts[0].split(".")
+        value = parts[1]
+
+        if len(path_parts) == 3:
+            phase, step, key = path_parts
+            if phase in config["phases"] and step in config["phases"][phase]:
+                config["phases"][phase][step][key] = value
+                from tb_core import save_config
+                save_config(config, args.workdir)
+                print(f"Set {parts[0]} = {value}")
+            else:
+                print(f"Invalid path: {parts[0]}")
+                sys.exit(1)
+        else:
+            print("Format: phase.step.key=value")
+            sys.exit(1)
+    else:
+        import json
+        print(json.dumps(config, indent=2, ensure_ascii=False))
+
+
+def main():
+    parser = argparse.ArgumentParser(
+        prog="tb",
+        description="Task Board - orchestrate AI coding tools",
+    )
+    parser.add_argument(
+        "-C", "--workdir", default=".",
+        help="Working directory (default: current)",
+    )
+
+    sub = parser.add_subparsers(dest="command")
+
+    # init
+    p_init = sub.add_parser("init", help="Initialize a new task")
+    p_init.add_argument("title", help="Task title")
+    p_init.add_argument(
+        "--workflow",
+        choices=["full", "design", "implement"],
+        default="full",
+        help="Workflow to run: full pipeline, design-only, or implement-only",
+    )
+    p_init.add_argument("-r", "--requirements", help="Requirements text")
+    p_init.add_argument("--requirements-file", help="Read requirements text from a file")
+    p_init.add_argument("--plan-file", help="Seed implement workflow from an existing design/plan file")
+    p_init.add_argument("--no-tui", action="store_true", help="Don't start TUI after init")
+
+    # run
+    sub.add_parser("run", help="Continue running (opens TUI)")
+
+    # status
+    sub.add_parser("status", help="Show current task status")
+
+    # archive
+    sub.add_parser("archive", help="Archive current task")
+
+    # config
+    p_cfg = sub.add_parser("config", help="View or modify config")
+    p_cfg.add_argument("--set", help="Set value: phase.step.key=value")
+
+    args = parser.parse_args()
+
+    if not args.command:
+        parser.print_help()
+        sys.exit(0)
+
+    commands = {
+        "init": cmd_init,
+        "run": cmd_run,
+        "status": cmd_status,
+        "archive": cmd_archive,
+        "config": cmd_config,
+    }
+
+    commands[args.command](args)
+
+
+if __name__ == "__main__":
+    main()
